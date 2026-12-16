@@ -4,6 +4,7 @@ export interface EvalResult {
   bestMove: string;
   pv: string;
   depth: number;
+  source?: 'cloud' | 'local';
 }
 
 export class StockfishEngine {
@@ -16,44 +17,66 @@ export class StockfishEngine {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
-      const urls = [
-        'https://unpkg.com/stockfish.js@10.0.2/stockfish.js',
-        'https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.js',
-        'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js'
+      // Пробуем загрузить свежий однопоточный Stockfish 18 WASM (NNUE), при сбое - классический fallback
+      const candidates = [
+        {
+          js: 'https://cdn.jsdelivr.net/npm/@icarus2/stockfish-18-single@1.0.0/stockfish-18-single.min.js',
+          wasm: 'https://cdn.jsdelivr.net/npm/@icarus2/stockfish-18-single@1.0.0/stockfish-18-single.wasm',
+        },
+        {
+          js: 'https://unpkg.com/stockfish.js@10.0.2/stockfish.js',
+          wasm: '',
+        },
       ];
 
-      let scriptText = '';
-      for (const url of urls) {
+      for (const cand of candidates) {
         try {
-          const resp = await fetch(url);
-          if (resp.ok) {
-            scriptText = await resp.text();
-            break;
+          const resp = await fetch(cand.js);
+          if (!resp.ok) continue;
+          let scriptText = await resp.text();
+
+          if (cand.wasm) {
+            scriptText = scriptText.replace(
+              /stockfish-18-single\.wasm/g,
+              cand.wasm
+            );
+          }
+
+          const blob = new Blob([scriptText], { type: 'application/javascript' });
+          const w = new Worker(URL.createObjectURL(blob));
+
+          const ok = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => {
+              w.terminate();
+              resolve(false);
+            }, 8000);
+
+            w.onerror = () => {
+              clearTimeout(timer);
+              w.terminate();
+              resolve(false);
+            };
+
+            w.onmessage = (e) => {
+              if (String(e.data).includes('uciok')) {
+                clearTimeout(timer);
+                resolve(true);
+              }
+            };
+            w.postMessage('uci');
+          });
+
+          if (ok) {
+            this.worker = w;
+            this.ready = true;
+            return;
           }
         } catch {
-          // try next CDN
+          // try next engine
         }
       }
 
-      if (!scriptText) {
-        throw new Error('Не удалось загрузить движок Stockfish. Проверьте интернет или отключите блокировщик рекламы.');
-      }
-
-      const blob = new Blob([scriptText], { type: 'application/javascript' });
-      this.worker = new Worker(URL.createObjectURL(blob));
-
-      await new Promise<void>((resolve, reject) => {
-        if (!this.worker) return reject(new Error('Worker error'));
-        const timer = setTimeout(() => reject(new Error('Таймаут запуска Stockfish')), 10000);
-        this.worker.onmessage = (e) => {
-          if (String(e.data).includes('uciok')) {
-            clearTimeout(timer);
-            this.ready = true;
-            resolve();
-          }
-        };
-        this.worker.postMessage('uci');
-      });
+      throw new Error('Не удалось запустить ни один движок Stockfish. Проверьте интернет.');
     })();
 
     try {
@@ -63,12 +86,44 @@ export class StockfishEngine {
     }
   }
 
-  async evaluate(fen: string, depth = 11): Promise<EvalResult> {
+  async checkLichessCloud(fen: string): Promise<EvalResult | null> {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1400);
+      const url = `https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=1`;
+      const resp = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const firstPv = data?.pvs?.[0];
+      if (!firstPv || !firstPv.moves) return null;
+
+      const bestMove = firstPv.moves.split(' ')[0] || '';
+      return {
+        cp: typeof firstPv.cp === 'number' ? firstPv.cp : null,
+        mate: typeof firstPv.mate === 'number' ? firstPv.mate : null,
+        bestMove,
+        pv: firstPv.moves,
+        depth: data.depth || 30,
+        source: 'cloud',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async evaluate(fen: string, depth = 13, useCloud = true): Promise<EvalResult> {
+    if (useCloud) {
+      const cloudRes = await this.checkLichessCloud(fen);
+      if (cloudRes) return cloudRes;
+    }
+
     await this.init();
 
     return new Promise((resolve) => {
       if (!this.worker) {
-        return resolve({ cp: 0, mate: null, bestMove: '', pv: '', depth: 0 });
+        return resolve({ cp: 0, mate: null, bestMove: '', pv: '', depth: 0, source: 'local' });
       }
 
       let lastCp: number | null = 0;
@@ -86,6 +141,7 @@ export class StockfishEngine {
           bestMove,
           pv: lastPv,
           depth: currentDepth || depth,
+          source: 'local',
         });
       };
 
@@ -132,10 +188,29 @@ export function cpToWinPercent(cp: number | null, mate: number | null): number {
   return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
 }
 
-export function classifyMove(winDiff: number, isBest: boolean) {
-  if (isBest || winDiff <= 2) return { label: 'Лучший', color: '#22c55e', badge: '★' };
-  if (winDiff <= 5) return { label: 'Отлично', color: '#4ade80', badge: '!' };
-  if (winDiff <= 10) return { label: 'Неточность', color: '#eab308', badge: '?!' };
-  if (winDiff <= 20) return { label: 'Ошибка', color: '#f97316', badge: '?' };
+export function classifyMove(
+  winDiff: number,
+  isBest: boolean,
+  isCloudBook: boolean,
+  isSacrificeBrilliant: boolean
+) {
+  if (isCloudBook && winDiff <= 3) {
+    return { label: 'Книга', color: '#a88b5c', badge: '📖' };
+  }
+  if (isSacrificeBrilliant) {
+    return { label: 'Бриллиант', color: '#06b6d4', badge: '!!' };
+  }
+  if (isBest || winDiff <= 2) {
+    return { label: 'Лучший', color: '#22c55e', badge: '★' };
+  }
+  if (winDiff <= 5) {
+    return { label: 'Отлично', color: '#4ade80', badge: '!' };
+  }
+  if (winDiff <= 10) {
+    return { label: 'Неточность', color: '#eab308', badge: '?!' };
+  }
+  if (winDiff <= 20) {
+    return { label: 'Ошибка', color: '#f97316', badge: '?' };
+  }
   return { label: 'Зевок', color: '#ef4444', badge: '??' };
 }
