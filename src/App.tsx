@@ -48,6 +48,7 @@ export default function App() {
   const [currentIdx, setCurrentIdx] = useState(0);
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
   const [analyzing, setAnalyzing] = useState(false);
+  const [statusText, setStatusText] = useState('');
   const [progress, setProgress] = useState(0);
 
   const [chatInput, setChatInput] = useState('');
@@ -55,11 +56,17 @@ export default function App() {
   const [chatLoading, setChatLoading] = useState(false);
 
   const engineRef = useRef<StockfishEngine | null>(null);
+  const movesScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     engineRef.current = new StockfishEngine();
     loadPgn(SAMPLE_PGN);
   }, []);
+
+  useEffect(() => {
+    const activeBtn = movesScrollRef.current?.querySelector('[data-active="true"]');
+    activeBtn?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }, [currentIdx]);
 
   const saveKey = (val: string) => {
     setApiKey(val.trim());
@@ -96,6 +103,7 @@ export default function App() {
       setCurrentIdx(0);
       setShowImport(false);
       setChatAnswer('');
+      setStatusText('');
     } catch {
       alert('Не удалось прочитать PGN. Проверьте, что скопирован весь текст партии.');
     }
@@ -105,50 +113,60 @@ export default function App() {
     if (!engineRef.current || positions.length < 2) return;
     setAnalyzing(true);
     setProgress(0);
+    setStatusText('Загрузка Stockfish...');
 
-    await engineRef.current.init();
-    const evals: EvalResult[] = [];
+    try {
+      await engineRef.current.init();
+      const evals: EvalResult[] = [];
 
-    for (let i = 0; i < positions.length; i++) {
-      const res = await engineRef.current.evaluate(positions[i], 12);
-      evals.push(res);
-      setProgress(Math.round(((i + 1) / positions.length) * 100));
+      for (let i = 0; i < positions.length; i++) {
+        setStatusText(`Ход ${i}/${positions.length - 1}`);
+        const res = await engineRef.current.evaluate(positions[i], 11);
+        evals.push(res);
+        setProgress(Math.round(((i + 1) / positions.length) * 100));
+      }
+
+      const updated = movesData.map((m, i) => {
+        const before = evals[i];
+        const after = evals[i + 1];
+        const isWhiteMove = i % 2 === 0;
+
+        const winBefore = cpToWinPercent(before.cp, before.mate);
+        const winAfter = cpToWinPercent(after.cp, after.mate);
+
+        const playerWinBefore = isWhiteMove ? winBefore : 100 - winBefore;
+        const playerWinAfter = isWhiteMove ? winAfter : 100 - winAfter;
+        const winLoss = Math.max(0, playerWinBefore - playerWinAfter);
+
+        const game = new Chess(positions[i]);
+        const historyMove = game.moves({ verbose: true }).find((mv) => mv.san === m.san);
+        const uciPlayed = historyMove
+          ? `${historyMove.from}${historyMove.to}${historyMove.promotion || ''}`
+          : '';
+
+        const cls = classifyMove(winLoss, uciPlayed === before.bestMove);
+        const acc = Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * winLoss) - 3.1669));
+
+        return {
+          ...m,
+          evalAfter: after,
+          bestMoveBefore: before.bestMove,
+          label: cls.label,
+          color: cls.color,
+          badge: cls.badge,
+          accuracy: Math.round(acc),
+        };
+      });
+
+      setMovesData(updated);
+      setStatusText('');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка движка';
+      alert(msg);
+      setStatusText('');
+    } finally {
+      setAnalyzing(false);
     }
-
-    const updated = movesData.map((m, i) => {
-      const before = evals[i];
-      const after = evals[i + 1];
-      const isWhiteMove = i % 2 === 0;
-
-      const winBefore = cpToWinPercent(before.cp, before.mate);
-      const winAfter = cpToWinPercent(after.cp, after.mate);
-
-      const playerWinBefore = isWhiteMove ? winBefore : 100 - winBefore;
-      const playerWinAfter = isWhiteMove ? winAfter : 100 - winAfter;
-      const winLoss = Math.max(0, playerWinBefore - playerWinAfter);
-
-      const game = new Chess(positions[i]);
-      const historyMove = game.moves({ verbose: true }).find((mv) => mv.san === m.san);
-      const uciPlayed = historyMove
-        ? `${historyMove.from}${historyMove.to}${historyMove.promotion || ''}`
-        : '';
-
-      const cls = classifyMove(winLoss, uciPlayed === before.bestMove);
-      const acc = Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * winLoss) - 3.1669));
-
-      return {
-        ...m,
-        evalAfter: after,
-        bestMoveBefore: before.bestMove,
-        label: cls.label,
-        color: cls.color,
-        badge: cls.badge,
-        accuracy: Math.round(acc),
-      };
-    });
-
-    setMovesData(updated);
-    setAnalyzing(false);
   };
 
   const askCoach = async (customPrompt?: string) => {
@@ -175,7 +193,7 @@ ${
 
     try {
       const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -230,7 +248,7 @@ ${
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col max-w-md mx-auto pb-8">
-      <header className="flex items-center justify-between px-3 py-2.5 border-b border-slate-800 bg-slate-900/80 sticky top-0 z-20">
+      <header className="flex items-center justify-between px-3 py-2.5 border-b border-slate-800 bg-slate-900 sticky top-0 z-20">
         <span className="font-bold text-base tracking-tight flex items-center gap-1.5">
           AI Chess Review
         </span>
@@ -255,8 +273,8 @@ ${
         </div>
       </header>
 
-      <div className="px-3 pt-2">
-        <div className="flex items-center justify-between text-xs text-slate-400 mb-1">
+      <div className="px-3 pt-2.5">
+        <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
           <span>
             Оценка: <strong className="text-white">{evalText}</strong>
           </span>
@@ -313,14 +331,14 @@ ${
             </div>
           ) : (
             <span className="text-xs text-slate-400">
-              Начальная позиция — нажмите «Анализ»
+              {statusText || 'Начальная позиция — нажмите «Анализ»'}
             </span>
           )}
 
           <button
             onClick={runFullAnalysis}
             disabled={analyzing}
-            className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold flex items-center gap-1.5 shrink-0"
+            className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-70 text-xs font-bold flex items-center gap-1.5 shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
             {analyzing ? `${progress}%` : 'Анализ'}
@@ -356,31 +374,35 @@ ${
       </div>
 
       <div className="px-3 pt-2.5">
-        <div className="flex gap-1.5 overflow-x-auto pb-1.5">
-          {movesData.map((m, idx) => (
-            <button
-              key={idx}
-              onClick={() => {
-                setCurrentIdx(idx + 1);
-                setChatAnswer('');
-              }}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 border flex items-center gap-1 ${
-                currentIdx === idx + 1
-                  ? 'bg-slate-800 border-emerald-500 text-white'
-                  : 'bg-slate-900 border-slate-800 text-slate-300'
-              }`}
-            >
-              <span className="text-slate-500">
-                {idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}.` : ''}
-              </span>
-              <span>{m.san}</span>
-              {m.badge && (
-                <span style={{ color: m.color }} className="font-bold">
-                  {m.badge}
+        <div ref={movesScrollRef} className="flex gap-1.5 overflow-x-auto pb-1.5">
+          {movesData.map((m, idx) => {
+            const isActive = currentIdx === idx + 1;
+            return (
+              <button
+                key={idx}
+                data-active={isActive}
+                onClick={() => {
+                  setCurrentIdx(idx + 1);
+                  setChatAnswer('');
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium shrink-0 border flex items-center gap-1 ${
+                  isActive
+                    ? 'bg-slate-800 border-emerald-500 text-white'
+                    : 'bg-slate-900 border-slate-800 text-slate-300'
+                }`}
+              >
+                <span className="text-slate-500">
+                  {idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}.` : ''}
                 </span>
-              )}
-            </button>
-          ))}
+                <span>{m.san}</span>
+                {m.badge && (
+                  <span style={{ color: m.color }} className="font-bold">
+                    {m.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -491,4 +513,4 @@ ${
       )}
     </div>
   );
-}
+            }
