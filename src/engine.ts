@@ -9,30 +9,62 @@ export interface EvalResult {
 export class StockfishEngine {
   private worker: Worker | null = null;
   private ready = false;
+  private initPromise: Promise<void> | null = null;
 
   async init(): Promise<void> {
-    if (this.worker) return;
-    const response = await fetch(
-      'https://cloudflare.com'
-    );
-    const scriptText = await response.text();
-    const blob = new Blob([scriptText], { type: 'application/javascript' });
-    this.worker = new Worker(URL.createObjectURL(blob));
+    if (this.ready && this.worker) return;
+    if (this.initPromise) return this.initPromise;
 
-    return new Promise((resolve) => {
-      if (!this.worker) return resolve();
-      this.worker.onmessage = (e) => {
-        if (String(e.data).includes('uciok')) {
-          this.ready = true;
-          resolve();
+    this.initPromise = (async () => {
+      const urls = [
+        'https://unpkg.com/stockfish.js@10.0.2/stockfish.js',
+        'https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js'
+      ];
+
+      let scriptText = '';
+      for (const url of urls) {
+        try {
+          const resp = await fetch(url);
+          if (resp.ok) {
+            scriptText = await resp.text();
+            break;
+          }
+        } catch {
+          // try next CDN
         }
-      };
-      this.worker.postMessage('uci');
-    });
+      }
+
+      if (!scriptText) {
+        throw new Error('Не удалось загрузить движок Stockfish. Проверьте интернет или отключите блокировщик рекламы.');
+      }
+
+      const blob = new Blob([scriptText], { type: 'application/javascript' });
+      this.worker = new Worker(URL.createObjectURL(blob));
+
+      await new Promise<void>((resolve, reject) => {
+        if (!this.worker) return reject(new Error('Worker error'));
+        const timer = setTimeout(() => reject(new Error('Таймаут запуска Stockfish')), 10000);
+        this.worker.onmessage = (e) => {
+          if (String(e.data).includes('uciok')) {
+            clearTimeout(timer);
+            this.ready = true;
+            resolve();
+          }
+        };
+        this.worker.postMessage('uci');
+      });
+    })();
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
   }
 
-  async evaluate(fen: string, depth = 13): Promise<EvalResult> {
-    if (!this.worker || !this.ready) await this.init();
+  async evaluate(fen: string, depth = 11): Promise<EvalResult> {
+    await this.init();
 
     return new Promise((resolve) => {
       if (!this.worker) {
@@ -45,6 +77,22 @@ export class StockfishEngine {
       let currentDepth = 0;
       const turn = fen.split(' ')[1];
       const mult = turn === 'w' ? 1 : -1;
+
+      const finish = (bestMove: string) => {
+        clearTimeout(timeout);
+        resolve({
+          cp: lastCp,
+          mate: lastMate,
+          bestMove,
+          pv: lastPv,
+          depth: currentDepth || depth,
+        });
+      };
+
+      const timeout = setTimeout(() => {
+        this.worker?.postMessage('stop');
+        finish(lastPv.split(' ')[0] || '');
+      }, 3500);
 
       this.worker.onmessage = (e) => {
         const line = String(e.data);
@@ -66,13 +114,7 @@ export class StockfishEngine {
           if (pvMatch) lastPv = pvMatch[1];
         } else if (line.startsWith('bestmove')) {
           const bestMove = line.split(' ')[1] || '';
-          resolve({
-            cp: lastCp,
-            mate: lastMate,
-            bestMove,
-            pv: lastPv,
-            depth: currentDepth,
-          });
+          finish(bestMove);
         }
       };
 
